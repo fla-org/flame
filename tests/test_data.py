@@ -20,15 +20,12 @@ import torch
 from datasets import Dataset
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from flame.data import (
-    OnlineTokenizedIterableDataset,
-    ParallelAwareDataLoader,
-)
-
+from flame.data import DataCollatorForLanguageModeling, OnlineTokenizedIterableDataset, ParallelAwareDataLoader
 
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+
 
 class DummyTokenizer:
     """Deterministic stand-in for a HF tokenizer.
@@ -269,3 +266,44 @@ def test_resume_preserves_seq_len(seq_len):
     for _ in range(5):
         batch = next(iter(dl2))
         assert batch["input_ids"].shape == (1, seq_len)
+
+
+@pytest.mark.parametrize("bounds", [[0, 5, 8], [[0, 5, 8]], torch.tensor([0, 9, 5, 9, 8])[::2]])
+@pytest.mark.parametrize("context_len, expected", [(None, [0, 5, 8]), (3, [0, 3, 5, 8])])
+def test_varlen_precomputed_boundaries(bounds, context_len, expected):
+    ids = [0, 1, 2, 3, 4, 0, 5, 6]
+    collate = DataCollatorForLanguageModeling(DummyTokenizer(), context_len=context_len, varlen=True)
+    batch = collate([{"input_ids": ids, "cu_seqlens": bounds}])
+    offsets = batch["cu_seqlens"]
+    assert offsets.tolist() == expected
+    assert offsets.dtype == torch.int32 and offsets.is_contiguous()
+    assert offsets.device == batch["input_ids"].device
+    assert batch["input_ids"].tolist() == batch["labels"].tolist() == [ids]
+    for bos, eos in ((0, None), (None, 4), (0, 1)):
+        collate.tokenizer.bos_token_id = bos
+        collate.tokenizer.eos_token_id = eos
+        assert torch.equal(collate([ids])["cu_seqlens"], offsets)
+
+
+@pytest.mark.parametrize("bounds", [[0], [1, 8], [0, 7], [0, 5, 3, 8], [[0, 4], [4, 8]], [0, 1.5, 8], [0, 2**32 + 3, 8]])
+def test_varlen_invalid_boundaries(bounds):
+    collate = DataCollatorForLanguageModeling(DummyTokenizer(), varlen=True)
+    with pytest.raises(ValueError, match="cu_seqlens"):
+        collate([{"input_ids": list(range(8)), "cu_seqlens": bounds}])
+
+
+def test_varlen_empty_segments():
+    collate = DataCollatorForLanguageModeling(DummyTokenizer(), context_len=3, varlen=True)
+    batch = collate([{"input_ids": list(range(5)), "cu_seqlens": [0, 0, 5, 5]}])
+    assert batch["cu_seqlens"].tolist() == [0, 0, 3, 5, 5]
+    collate.tokenizer.bos_token_id = 0
+    assert collate([[]])["cu_seqlens"].tolist() == [0, 0]
+
+
+def test_varlen_invalid_shape_and_context():
+    collate = DataCollatorForLanguageModeling(DummyTokenizer(), context_len=0, varlen=True)
+    with pytest.raises(ValueError, match="context_len"):
+        collate([{"input_ids": [1, 2], "cu_seqlens": [0, 2]}])
+    collate.context_len = None
+    with pytest.raises(ValueError, match="input_ids"):
+        collate([{"input_ids": [[1, 2]], "cu_seqlens": [0, 2]}])

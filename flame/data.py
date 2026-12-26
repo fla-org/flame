@@ -15,10 +15,9 @@ from datasets import Dataset, IterableDataset, interleave_datasets, load_dataset
 from datasets.iterable_dataset import ShufflingConfig
 from torch.distributed.checkpoint.stateful import Stateful
 from torchdata.stateful_dataloader import StatefulDataLoader
-from transformers import PreTrainedTokenizer
-
 from torchtitan.tools import utils
 from torchtitan.tools.logging import logger
+from transformers import PreTrainedTokenizer
 
 
 class BufferShuffledIterableDataset(IterableDataset):
@@ -328,7 +327,7 @@ class DataCollatorForLanguageModeling:
         - `input_ids`: Tensor of input IDs. Shape `[batch_size, seq_len]` if `varlen=False`, `[1, total_len]` if `varlen=True`.
         - `labels`: Tensor of labels. Shape matches `input_ids`. Padding positions are masked with -100 if `varlen=False`.
         - `attention_mask`: Tensor indicating non-padding tokens (only if `varlen=False`). Shape matches `input_ids`.
-        - `cu_seqlens`: Tensor of cumulative sequence lengths (only if `varlen=True`). Shape `[1, num_sequences + 1]`.
+        - `cu_seqlens`: Cumulative sequence lengths (only if `varlen=True`). Shape `[num_sequences + 1]`.
 
     NOTE: When `varlen=True`, the `batch_size` must be 1.
     """
@@ -336,6 +335,40 @@ class DataCollatorForLanguageModeling:
     tokenizer: PreTrainedTokenizer
     context_len: Optional[int] = None
     varlen: bool = False
+
+    def _varlen_offsets(self, ids: torch.Tensor, offsets: Optional[torch.Tensor]) -> torch.Tensor:
+        if ids.ndim != 1:
+            raise ValueError('varlen=True requires one-dimensional input_ids per example')
+        length = ids.numel()
+        if offsets is not None:
+            if offsets.ndim == 2 and offsets.size(0) == 1:
+                offsets = offsets[0]
+            if offsets.ndim != 1 or offsets.dtype == torch.bool or offsets.is_floating_point() or offsets.is_complex():
+                raise ValueError('cu_seqlens must be a vector of integer offsets or a single row')
+            # Check the original offsets before narrowing to int32.
+            bounds = offsets.tolist()
+            if len(bounds) < 2 or bounds[0] != 0 or bounds[-1] != length:
+                raise ValueError('cu_seqlens must start at 0 and end at the input length')
+            if any(i > j for i, j in zip(bounds, bounds[1:])):
+                raise ValueError('cu_seqlens must be non-decreasing')
+        else:
+            if self.tokenizer.bos_token_id is not None:
+                interior = torch.where(ids[1:] == self.tokenizer.bos_token_id)[0] + 1
+            elif self.tokenizer.eos_token_id is not None:
+                interior = torch.where(ids[:-1] == self.tokenizer.eos_token_id)[0] + 1
+            else:
+                raise ValueError('varlen=True requires cu_seqlens, a bos_token_id or an eos_token_id')
+            bounds = [0, *interior.tolist(), length]
+
+        if self.context_len is not None:
+            if self.context_len <= 0:
+                raise ValueError('context_len must be positive')
+            split = [0]
+            for i, j in zip(bounds, bounds[1:]):
+                split.extend(range(i + self.context_len, j, self.context_len))
+                split.append(j)
+            bounds = split
+        return torch.tensor(bounds, dtype=torch.int32, device=ids.device)
 
     def __call__(self, examples: List[Union[List[int], Dict[str, Any]]]) -> Dict[str, Any]:
         if not isinstance(examples[0], Dict):
@@ -346,7 +379,9 @@ class DataCollatorForLanguageModeling:
             for key in ['input_ids', 'cu_seqlens']:
                 if key not in example:
                     continue
-                if isinstance(example[key], List):
+                if key == 'cu_seqlens' and self.varlen:
+                    tensorized[key] = torch.as_tensor(example[key])
+                elif isinstance(example[key], List):
                     tensorized[key] = torch.tensor(example[key], dtype=torch.long)
                 elif isinstance(example[key], np.ndarray):
                     tensorized[key] = torch.from_numpy(example[key])
@@ -393,103 +428,7 @@ class DataCollatorForLanguageModeling:
 
             batch = {'input_ids': torch.cat([example['input_ids'] for example in examples], dim=0).unsqueeze(0)}
 
-            # --- cu_seqlens calculation logic remains the same ---
-            if 'cu_seqlens' in examples[0]:
-                batch['cu_seqlens'] = (
-                    torch.cat([example['cu_seqlens'] for example in examples], dim=0).unsqueeze(0).to(dtype=torch.int32)
-                )  # Ensure int32
-            else:
-                # determine boundaries by bos/eos positions
-                # Check for bos_token_id first
-                if self.tokenizer.bos_token_id is not None:
-                    cu_seqlens = []
-                    # Handle case where the sequence doesn't start with BOS
-                    if batch['input_ids'][0, 0] != self.tokenizer.bos_token_id:
-                        cu_seqlens.append(torch.tensor([0], device=batch['input_ids'].device))  # Match device
-                    # Find all BOS token positions
-                    bos_positions = torch.where(batch['input_ids'].eq(self.tokenizer.bos_token_id))[1]
-                    # Ensure bos_positions is on the correct device if empty
-                    if bos_positions.numel() == 0 and len(cu_seqlens) > 0:
-                        cu_seqlens.append(bos_positions.to(cu_seqlens[0].device))
-                    elif bos_positions.numel() > 0:
-                        cu_seqlens.append(bos_positions)
-                    # Add the end of the entire batch
-                    cu_seqlens.append(
-                        torch.tensor([batch['input_ids'].size(1)], device=batch['input_ids'].device)
-                    )  # Match device and use size(1)
-                    # Filter out empty tensors before cat
-                    cu_seqlens = [t for t in cu_seqlens if t.numel() > 0]
-                    if not cu_seqlens:  # Handle case where input is empty or has no BOS
-                        batch['cu_seqlens'] = torch.tensor(
-                            [0, batch['input_ids'].size(1)], dtype=torch.int32, device=batch['input_ids'].device
-                        )
-                    else:
-                        batch['cu_seqlens'] = torch.cat(cu_seqlens, dim=0).to(dtype=torch.int32)
-
-                # Else, check for eos_token_id
-                elif self.tokenizer.eos_token_id is not None:
-                    cu_seqlens = [torch.tensor([0], device=batch['input_ids'].device)]  # Match device
-                    # Find positions *after* EOS tokens
-                    eos_positions = torch.where(batch['input_ids'].eq(self.tokenizer.eos_token_id))[1] + 1
-                    # Ensure eos_positions is on the correct device if empty
-                    if eos_positions.numel() > 0:
-                        cu_seqlens.append(eos_positions)
-                    # Handle case where the sequence doesn't end with EOS
-                    if batch['input_ids'][0, -1] != self.tokenizer.eos_token_id:
-                        # Only add the final length if the last found EOS wasn't already the end
-                        if eos_positions.numel() == 0 or eos_positions[-1] != batch['input_ids'].size(1):
-                            cu_seqlens.append(
-                                torch.tensor([batch['input_ids'].size(1)], device=batch['input_ids'].device)
-                            )  # Match device and use size(1)
-                    # Filter out empty tensors before cat
-                    cu_seqlens = [t for t in cu_seqlens if t.numel() > 0]
-                    if not cu_seqlens:  # Handle case where input is empty or has no EOS
-                        batch['cu_seqlens'] = torch.tensor(
-                            [0, batch['input_ids'].size(1)], dtype=torch.int32, device=batch['input_ids'].device
-                        )
-                    else:
-                        batch['cu_seqlens'] = torch.cat(cu_seqlens, dim=0).to(dtype=torch.int32)
-                # Else, neither BOS nor EOS is usable
-                else:
-                    raise ValueError(
-                        'For varlen=True without precomputed cu_seqlens, the tokenizer must have either a bos_token_id '
-                        'or an eos_token_id defined to act as sequence separators.'
-                    )
-
-                # --- cu_seqlens validation checks remain the same ---
-                if batch['cu_seqlens'].numel() < 2:
-                    raise ValueError(f'Calculated cu_seqlens must have at least start and end: {batch["cu_seqlens"]}')
-                if not torch.all(batch['cu_seqlens'][1:] >= batch['cu_seqlens'][:-1]):
-                    raise ValueError(f'Calculated cu_seqlens are not monotonically increasing: {batch["cu_seqlens"]}')
-                if batch['cu_seqlens'][0] != 0:
-                    raise ValueError(f'Calculated cu_seqlens do not start at 0: {batch["cu_seqlens"]}')
-                if batch['cu_seqlens'][-1] != batch['input_ids'].size(1):
-                    # Allow empty sequence case where cu_seqlens=[0, 0] and input_ids.size(1)=0
-                    if not (batch['cu_seqlens'].tolist() == [0, 0] and batch['input_ids'].size(1) == 0):
-                        raise ValueError(
-                            f'Calculated cu_seqlens do not end at total length {batch["input_ids"].size(1)}: '
-                            f'{batch["cu_seqlens"]}'
-                        )
-
-                # --- context_len splitting logic remains the same ---
-                if self.context_len is not None:
-                    # This logic splits sequences based on context_len *after* initial boundaries are found
-                    bos = batch['cu_seqlens'][:-1].tolist()
-                    eos = batch['cu_seqlens'][1:].tolist()
-                    # Handle empty sequences between boundaries
-                    split_boundaries = []
-                    for i, j in zip(bos, eos):
-                        if i < j:  # Only process non-empty sequences
-                            split_boundaries.append(torch.arange(i, j, self.context_len, device=batch['input_ids'].device))
-                    # Add the final end point if it wasn't included by arange
-                    final_end_point = torch.tensor([batch['input_ids'].size(1)], device=batch['input_ids'].device)
-                    # Concatenate all boundaries
-                    if not split_boundaries:  # Handle case of completely empty input
-                        batch['cu_seqlens'] = torch.tensor([0, 0], dtype=torch.int32, device=batch['input_ids'].device)
-                    else:
-                        batch['cu_seqlens'] = torch.cat(split_boundaries + [final_end_point]).to(dtype=torch.int32)
-                        # Ensure uniqueness and sort, as arange might duplicate the endpoint
-                        batch['cu_seqlens'] = torch.unique(batch['cu_seqlens'])
+            batch['cu_seqlens'] = self._varlen_offsets(batch['input_ids'][0], examples[0].get('cu_seqlens'))
 
             # Create labels directly from input_ids, NO padding mask needed for varlen
             labels = batch['input_ids'].clone()
