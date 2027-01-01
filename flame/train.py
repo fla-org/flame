@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+import math
 import os
 import time
 from datetime import timedelta
@@ -56,6 +57,41 @@ register_train_spec(
         build_loss_fn=build_cross_entropy_loss,
     )
 )
+
+
+# ── Periodic validation / perplexity ──────────────────────────────────────────
+def cache_val_batches(val_dataloader, n):
+    out = []
+    for i, batch in enumerate(val_dataloader):
+        if i >= n:
+            break
+        out.append({k: v.clone() for k, v in batch.items()})
+    return out
+
+
+@torch.no_grad()
+def evaluate(model, val_batches, device_type, parallel_dims, world_mesh, amp_ctx):
+    model.eval()
+    total = torch.zeros((), device=device_type)
+    for batch in val_batches:
+        input_ids = batch["input_ids"].to(device_type)
+        labels = batch["labels"].to(device_type)
+        cu = batch["cu_seqlens"].to(device_type) if "cu_seqlens" in batch else None
+        if cu is not None:
+            pos = prepare_position_ids(cu).to(torch.int32)
+        else:
+            pos = torch.arange(input_ids.shape[1], device=device_type).repeat(input_ids.shape[0], 1).to(torch.int32)
+        with amp_ctx:
+            out = model(input_ids=input_ids, labels=labels, position_ids=pos, cu_seqlens=cu)
+        total += out.loss.detach()
+    model.train()
+
+    avg = total / max(len(val_batches), 1)
+    if parallel_dims.dp_replicate_enabled or parallel_dims.dp_shard_enabled or parallel_dims.cp_enabled:
+        avg = dist_utils.dist_mean(avg, world_mesh["dp_cp"])
+    loss = avg.item()
+    return {"val/loss": loss, "val/ppl": math.exp(min(loss, 20))}
+# ──────────────────────────────────────────────────────────────────────────────
 
 
 # Enable debug tracing on failure: https://pytorch.org/docs/stable/elastic/errors.html
@@ -180,6 +216,52 @@ def main(job_config: JobConfig):
         persistent_workers=job_config.training.persistent_workers,
         snapshot_every_n_steps=job_config.checkpoint.interval,
     )
+
+    # ── Validation dataloader ──────────────────────────────────────────────
+    # Assumes job_config.training has a dataset_split_val field (e.g. "validation"
+    # or "test"). Falls back gracefully if it doesn't exist.
+    val_batches = None
+    val_split = getattr(job_config.training, "dataset_split_val", "validation")
+    eval_interval = getattr(job_config.training, "eval_interval", 500)
+    eval_steps = getattr(job_config.training, "eval_steps", 20)
+
+    if val_split is not None:
+        logger.info(f"Building validation dataloader (split='{val_split}')...")
+        val_dataset = build_dataset(
+            dataset=job_config.training.dataset,
+            dataset_name=job_config.training.dataset_name,
+            dataset_split=val_split,
+            data_dir=job_config.training.data_dir,
+            data_files=job_config.training.data_files,
+            data_probs=job_config.training.data_probs,
+            streaming=job_config.training.streaming,
+            dp_degree=dp_degree,
+            num_workers=job_config.training.num_workers,
+            seed=job_config.training.seed,
+        )
+        val_dataloader = build_dataloader(
+            dataset=val_dataset,
+            tokenizer=tokenizer,
+            rank=dp_rank,
+            world_size=dp_degree,
+            batch_size=job_config.training.batch_size,
+            seq_len=job_config.training.seq_len,
+            context_len=job_config.training.context_len,
+            varlen=job_config.training.varlen,
+            num_workers=job_config.training.num_workers,
+            pin_memory=False,
+            persistent_workers=False,
+            snapshot_every_n_steps=0,
+        )
+        val_batches = cache_val_batches(val_dataloader, eval_steps)
+        logger.info(f"Cached {len(val_batches)} validation batches")
+        del val_dataloader  # no longer needed; frees its workers
+    else:
+        logger.warning(
+            "No dataset_split_val set in job config — eval loop disabled. "
+            "Add `dataset_split_val = 'validation'` to [training] to enable it."
+        )
+    # ──────────────────────────────────────────────────────────────────────
 
     logger.info(f"Loading model config from {job_config.model.config}")
     model_config = AutoConfig.from_pretrained(job_config.model.config)
@@ -365,6 +447,11 @@ def main(job_config: JobConfig):
         * job_config.training.gradient_accumulation_steps
     )
     num_tokens_per_step = global_batch_size * job_config.training.seq_len
+
+    # ── best-val tracking (persists across resume via train_state) ────────
+    best_val_loss = train_state.best_val_loss
+    # ──────────────────────────────────────────────────────────────────────
+
     # train loop
     logger.info(f"{color.red}***** Running training *****{color.reset}")
     logger.info(f"{color.green}  Training starts at step {train_state.step + 1}")
@@ -391,6 +478,9 @@ def main(job_config: JobConfig):
     )
     logger.info(
         f"{color.green}  Number of parameters = {model_param_count:,} {color.reset}"
+    )
+    logger.info(
+        f"{color.green}  Eval every = {eval_interval} steps ({eval_steps} val batches) {color.reset}"
     )
 
     with (
@@ -587,6 +677,46 @@ def main(job_config: JobConfig):
                     f"{color.blue}lr: {last_lr:.4e} gnorm: {grad_norm:5.2f} "
                     f"{color.magenta}[{str(train_state.elapsed).split('.')[0]:>8}<{str(eta).split('.')[0]:>8}]{color.reset}"
                 )
+
+            # ── periodic eval ───────────────────────────────────────────────
+            if (
+                val_batches is not None
+                and train_state.step % eval_interval == 0
+            ):
+                eval_metrics = evaluate(
+                    model=model,
+                    val_batches=val_batches,
+                    device_type=device_type,
+                    parallel_dims=parallel_dims,
+                    world_mesh=world_mesh,
+                    amp_ctx=maybe_enable_amp,
+                )
+
+                val_loss = eval_metrics["val/loss"]
+                val_ppl = eval_metrics["val/ppl"]
+
+                metric_logger.logger.log(
+                    {
+                        "val/loss": val_loss,
+                        "val/ppl": val_ppl,
+                    },
+                    train_state.step,
+                )
+                logger.info(
+                    f"{color.green}[eval step {train_state.step}]  "
+                    f"val_loss: {val_loss:.4f}  val_ppl: {val_ppl:.2f}{color.reset}"
+                )
+
+                # best-val checkpoint
+                if val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    # store on train_state so it survives checkpointing, if supported
+                    train_state.best_val_loss = best_val_loss
+                    logger.info(
+                        f"{color.green}  ↳ new best val loss {best_val_loss:.4f} "
+                        f"— forcing checkpoint{color.reset}"
+                    )
+                    checkpoint.save(train_state.step, force=True)
 
             checkpoint.save(
                 train_state.step, force=(train_state.step == job_config.training.steps)
